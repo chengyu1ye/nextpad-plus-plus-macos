@@ -1977,6 +1977,7 @@ static void _nppTahoeRoundEditorCard(NSView *container, NSView *content) {
     TabManager       *_tabManager;
     FindReplacePanel *_findPanel;
     NSView           *_statusBar;
+    NSLayoutConstraint *_statusHeight;
     NSTextField      *_statusLeft;
     NSTextField      *_statusRight;
     NSTextField      *_gitBranchLabel;
@@ -2049,6 +2050,8 @@ static void _nppTahoeRoundEditorCard(NSView *container, NSView *content) {
 
     // Scroll synchronization
     BOOL _syncVerticalScrolling;
+    BOOL _inCloseBatch;   // -_closeEditors:inManager: is closing several tabs
+    BOOL _closingIntoClone; // -_transferEditor: closes a tab its clone replaces
     BOOL _syncHorizontalScrolling;
     intptr_t _syncColumnDelta;  // column offset between views when sync was enabled
     intptr_t _syncLineDelta;    // line offset between views when sync was enabled
@@ -4234,7 +4237,7 @@ static BOOL groupHasTrailingSep(NSString *ident) {
         [_statusBar.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
         [_statusBar.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
         [_statusBar.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
-        [_statusBar.heightAnchor constraintEqualToConstant:22],
+        (_statusHeight = [_statusBar.heightAnchor constraintEqualToConstant:22]),
     ]];
 
     // Collapse secondary views and side panel initially, then restore saved panel state
@@ -4260,11 +4263,12 @@ static BOOL groupHasTrailingSep(NSString *ident) {
     ((NppDropView *)_tabManager.contentView).dropHandler = ^(NSArray<NSString *> *paths) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
+        EditorView *last = nil;
         for (NSString *path in paths) {
-            [strongSelf->_tabManager openFileAtPath:path];
-            [strongSelf addToRecentFiles:path];
+            EditorView *ed = [strongSelf openFileAtPath:path];   // focuses it if open in any window
+            if (ed) last = ed;
         }
-        [strongSelf updateTitle];
+        [strongSelf _surfaceWindowOfEditor:last];
     };
 }
 
@@ -4693,10 +4697,23 @@ static BOOL groupHasTrailingSep(NSString *ident) {
             sptr_t docLen = [sci message:SCI_GETLENGTH];
             sptr_t anchor = MAX((sptr_t)0, MIN((sptr_t)startPos.longLongValue, docLen));
             sptr_t caret  = MAX((sptr_t)0, MIN((sptr_t)endPos.longLongValue,   docLen));
-            NSInteger selMode = [info[@"selMode"] integerValue];
-            if (selMode > 0)
-                [sci message:SCI_SETSELECTIONMODE wParam:(uptr_t)selMode];
             [sci message:SCI_SETSEL wParam:(uptr_t)anchor lParam:(sptr_t)caret];
+            // SCI_SETSEL always leaves a stream selection and clears the
+            // rectangular corners, so the saved mode goes on after it.
+            // SCI_CHANGESELECTIONMODE, unlike SCI_SETSELECTIONMODE, does not
+            // turn on extend-on-move. Lines mode re-applies the range itself.
+            // Only rectangle mode takes the range as its corners, so a thin
+            // selection passes through it first; setting a corner again then
+            // lays the selection out across its lines.
+            NSInteger selMode = [info[@"selMode"] integerValue];
+            if (selMode == SC_SEL_RECTANGLE || selMode == SC_SEL_THIN) {
+                [sci message:SCI_CHANGESELECTIONMODE wParam:SC_SEL_RECTANGLE];
+                if (selMode == SC_SEL_THIN)
+                    [sci message:SCI_CHANGESELECTIONMODE wParam:SC_SEL_THIN];
+                [sci message:SCI_SETANCHOR wParam:(uptr_t)anchor];
+            } else if (selMode > 0) {
+                [sci message:SCI_CHANGESELECTIONMODE wParam:(uptr_t)selMode];
+            }
             // If the caret line sits inside a still-collapsed fold,
             // expand the enclosing folds so the caret is reachable.
             sptr_t caretLine = [sci message:SCI_LINEFROMPOSITION wParam:(uptr_t)caret];
@@ -5062,10 +5079,52 @@ static void removeMacroFromShortcutsXML(NSString *name) {
 
 #pragma mark - Public
 
-- (void)openFileAtPath:(NSString *)path {
-    [_tabManager openFileAtPath:path];
+- (EditorView *)openFileAtPath:(NSString *)path {
+    EditorView *ed = [self _focusEditorForOpenPath:path];
+    if (!ed) ed = [_tabManager openFileAtPath:path];
     [self addToRecentFiles:path];
     [self updateTitle];
+    return ed;
+}
+
+/// After opening several files (some may already have been open in other
+/// windows, which each brought their window forward), bring forward the window
+/// that shows the LAST of them, so the batch ends where it finished.
+- (void)_surfaceWindowOfEditor:(nullable EditorView *)ed {
+    id owner = ed.window.windowController;
+    if ([owner isKindOfClass:[MainWindowController class]]) {
+        MainWindowController *mwc = (MainWindowController *)owner;
+        if (!mwc.window.isKeyWindow) [mwc bringWindowForward];
+    }
+}
+
+/// If `path` is already open in this window (any pane) or another window,
+/// select that tab, bring its window forward when it is not this one, and
+/// return its editor. With tabs movable between windows a file must not end
+/// up with a second, diverging buffer just because it is open elsewhere.
+- (nullable EditorView *)_focusEditorForOpenPath:(NSString *)path {
+    if (!path.length) return nil;
+    NSString *want = path.stringByStandardizingPath;
+    NSMutableArray<MainWindowController *> *controllers = [NSMutableArray arrayWithObject:self];
+    id appDel = NSApp.delegate;
+    if ([appDel isKindOfClass:[AppDelegate class]])
+        for (MainWindowController *mwc in [(AppDelegate *)appDel windowControllers])
+            if (mwc != self && !mwc.windowHasClosed) [controllers addObject:mwc];
+
+    for (MainWindowController *mwc in controllers) {
+        for (TabManager *mgr in [mwc sessionTabManagers]) {
+            NSArray<EditorView *> *eds = mgr.allEditors;
+            for (NSInteger i = 0; i < (NSInteger)eds.count; i++) {
+                NSString *have = eds[i].filePath;
+                if (!have || ![have.stringByStandardizingPath isEqualToString:want]) continue;
+                [mwc _revealPane:mgr];   // it may sit in a collapsed split pane
+                [mgr selectTabAtIndex:i];
+                if (mwc != self) [mwc bringWindowForward];
+                return eds[i];
+            }
+        }
+    }
+    return nil;
 }
 
 // Issue #63: macOS routes Finder "Open With…" / drag-drop / double-click
@@ -5098,6 +5157,7 @@ static void removeMacroFromShortcutsXML(NSString *name) {
     NSMutableArray *recents = [([ud stringArrayForKey:@"RecentFiles"] ?: @[]) mutableCopy];
     [recents removeObject:path];
     [recents insertObject:path atIndex:0];
+    [self _forgetClosedFile:path];  // open again: no longer a closed file
     if (recents.count > 15) [recents removeLastObject];
     [ud setObject:recents forKey:@"RecentFiles"];
     [self rebuildRecentFilesMenu];
@@ -5136,14 +5196,223 @@ static void removeMacroFromShortcutsXML(NSString *name) {
         [a runModal];
         return;
     }
-    [_tabManager openFileAtPath:path];
-    [self addToRecentFiles:path]; // move to top
-    [self updateTitle];
+    [self openFileAtPath:path];   // also moves it to the top of the recent list
 }
 
 - (void)clearRecentFiles:(id)sender {
     [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"RecentFiles"];
+    [self _clearClosedFiles];  // Windows keeps both in one list
     [self rebuildRecentFilesMenu];
+}
+
+#pragma mark - Restore Recent Closed File
+
+// Windows (IDM_FILE_RESTORELASTCLOSEDFILE) reopens the head of its recent-files
+// list, which only ever holds closed files. Open Recent here also lists files
+// that are still open, so closed tabs get a stack of their own. It is app-wide,
+// not per window, so the tabs of a window that was closed can still come back,
+// and it lives in memory only: open tabs already survive a relaunch through the
+// session. Untitled tabs are never recorded; like Windows, there is no path to
+// reopen. As on Windows, opening a file drops it from the stack.
+static const NSUInteger kClosedFileStackMax = 30;
+
+static NSMutableArray<NSDictionary *> *closedFileStack(void) {
+    static NSMutableArray<NSDictionary *> *stack;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ stack = [NSMutableArray array]; });
+    return stack;
+}
+
+- (void)_forgetClosedFile:(NSString *)path {
+    NSMutableArray<NSDictionary *> *stack = closedFileStack();
+    [stack removeObjectsAtIndexes:[stack indexesOfObjectsPassingTest:^BOOL(NSDictionary *e, NSUInteger i, BOOL *stop) {
+        return [e[@"filePath"] isEqualToString:path];
+    }]];
+}
+
+- (void)_clearClosedFiles { [closedFileStack() removeAllObjects]; }
+
+/// Push `ed` (about to close, owned by `mgr`) onto the closed-file stack with
+/// the view state needed to put it back where it was.
+- (void)_recordClosedEditor:(EditorView *)ed inManager:(TabManager *)mgr {
+    NSString *path = ed.filePath;
+    if (!path.length) return;
+
+    ScintillaView *sci = ed.scintillaView;
+    NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+    entry[@"filePath"]         = path;
+    entry[@"view"]             = mgr == _subTabManagerV ? @"V" : mgr == _subTabManagerH ? @"H" : @"main";
+    entry[@"language"]         = ed.currentLanguage ?: @"";
+    entry[@"languageIsUDL"]    = @(ed.currentLanguageIsUDL);
+    entry[@"startPos"]         = @([sci message:SCI_GETANCHOR]);
+    entry[@"endPos"]           = @([sci message:SCI_GETCURRENTPOS]);
+    entry[@"selMode"]          = @([sci message:SCI_GETSELECTIONMODE]);
+    entry[@"firstVisibleLine"] = @([sci message:SCI_GETFIRSTVISIBLELINE]);
+    entry[@"xOffset"]          = @([sci message:SCI_GETXOFFSET]);
+    // Only a buffer that matches the disk says how to read the file. With unsaved
+    // changes being discarded, a Set/Convert encoding may describe bytes that were
+    // never written. A clean buffer can still hold an older version too, when a
+    // change on disk was ignored, so the date and size are the ones the last
+    // load or save saw, not a fresh stat: the restore reapplies the encoding
+    // only while those exact bytes are still on disk.
+    if (!ed.isModified && !ed.largeFileMode && ed.loadedFileDate) {
+        entry[@"encoding"] = @(ed.fileEncoding);
+        entry[@"hasBOM"]   = @(ed.hasBOM);
+        entry[@"fileDate"] = ed.loadedFileDate;
+        entry[@"fileSize"] = @(ed.loadedFileSize);
+    }
+
+    [self _forgetClosedFile:path];
+    NSMutableArray<NSDictionary *> *stack = closedFileStack();
+    [stack addObject:entry];
+    if (stack.count > kClosedFileStackMax) [stack removeObjectAtIndex:0];
+}
+
+- (void)tabManager:(id)tabManager willCloseEditor:(EditorView *)editor {
+    // A clone still open in the other view keeps the document open. A batch
+    // run closing the files it processed is not the user closing tabs.
+    if (editor.cloneSibling || _suppressClosedFileRecording) return;
+    [self _recordClosedEditor:editor inManager:tabManager];
+}
+
+/// Record every tab of this window as it closes. A clone pair is recorded once,
+/// from the view met first (primary before secondary), and the active tab goes
+/// last so it is the first to come back. When the active tab is a clone, its
+/// pair is held back as a whole and recorded last through whichever member is
+/// met first, so a secondary active clone still comes back in the primary view.
+- (void)_recordClosedTabsOfWindow {
+    EditorView *active = [self currentEditor];
+    EditorView *lastEd = nil;
+    TabManager *lastMgr = nil;
+    NSMutableSet<EditorView *> *recorded = [NSMutableSet set];
+    for (TabManager *mgr in [self sessionTabManagers]) {
+        for (EditorView *ed in mgr.allEditors) {
+            if (active && (ed == active || ed == active.cloneSibling)) {
+                if (!lastEd) { lastEd = ed; lastMgr = mgr; }
+                continue;
+            }
+            if (ed.cloneSibling && [recorded containsObject:ed.cloneSibling]) continue;
+            [self _recordClosedEditor:ed inManager:mgr];
+            [recorded addObject:ed];
+        }
+    }
+    if (lastEd) [self _recordClosedEditor:lastEd inManager:lastMgr];
+}
+
+/// Bring forward a tab already showing `path` in a live window, preferring this
+/// window and, within a window, its active tab. Returns NO when none is open.
+/// (#410: a closed file that is open again elsewhere, e.g. the other copy of a
+/// file open in two windows, is focused rather than opened a second time.)
+- (BOOL)_focusOpenFileAtPath:(NSString *)path {
+    for (MainWindowController *mwc in [self _sessionContributingControllers]) {
+        EditorView *match = [[mwc currentEditor].filePath isEqualToString:path] ? [mwc currentEditor] : nil;
+        for (TabManager *mgr in [mwc sessionTabManagers]) {
+            for (EditorView *ed in mgr.allEditors) {
+                if (match ? ed != match : ![ed.filePath isEqualToString:path]) continue;
+                [mwc _revealPane:mgr];   // it may sit in a collapsed split pane
+                [mwc bringWindowForward];
+                [mgr selectTabAtIndex:(NSInteger)[mgr.allEditors indexOfObject:ed]];
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+/// Menu validation runs often, so no disk access here: an entry whose file has
+/// gone is skipped when the command runs, and one that is open again is focused.
+- (BOOL)_hasRestorableClosedFile {
+    return closedFileStack().count > 0;
+}
+
+- (void)_applyClosedFileState:(NSDictionary *)entry toEditor:(EditorView *)ed {
+    // Reapply the encoding only to the same bytes it was chosen for, and never
+    // over one the fresh load read from a BOM. reloadWithEncoding: does not
+    // validate the decode and leaves the buffer clean, so a wrong guess here
+    // would be written back by the next save.
+    NSNumber *enc = entry[@"encoding"];
+    BOOL bom = [entry[@"hasBOM"] boolValue];
+    NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:ed.filePath error:nil];
+    BOOL unchanged = attrs && [attrs.fileModificationDate isEqualToDate:entry[@"fileDate"]] &&
+                     attrs.fileSize == [entry[@"fileSize"] unsignedLongLongValue];
+    if (enc && unchanged && !ed.largeFileMode && !ed.hasBOM &&
+        (enc.unsignedIntegerValue != ed.fileEncoding || bom != ed.hasBOM))
+        [ed reloadWithEncoding:enc.unsignedIntegerValue hasBOM:bom error:nil];
+
+    // The UDL flag tells a UDL from a built-in of the same name, as in the
+    // session restore. A file that grew past the large-file threshold while
+    // closed was loaded as plain text on purpose: its old language would install
+    // a lexer and colourise the whole document.
+    NSString *lang = entry[@"language"];
+    BOOL langIsUDL = [entry[@"languageIsUDL"] boolValue];
+    if (lang && !ed.largeFileMode &&
+        (![lang isEqualToString:ed.currentLanguage ?: @""] || langIsUDL != ed.currentLanguageIsUDL))
+        [ed setLanguage:lang preferUDL:langIsUDL];
+
+    // Same order as the session restore: selection, then scroll, so the saved
+    // first visible line wins over the scroll ENSUREVISIBLE causes. Clamped in
+    // case the file changed on disk since it was closed.
+    ScintillaView *sci = ed.scintillaView;
+    sptr_t docLen = [sci message:SCI_GETLENGTH];
+    sptr_t anchor = MAX((sptr_t)0, MIN((sptr_t)[entry[@"startPos"] longLongValue], docLen));
+    sptr_t caret  = MAX((sptr_t)0, MIN((sptr_t)[entry[@"endPos"] longLongValue],   docLen));
+    [sci message:SCI_SETSEL wParam:(uptr_t)anchor lParam:caret];
+    // SCI_SETSEL always leaves a stream selection and clears the rectangular
+    // corners, so the saved mode goes on after it. SCI_CHANGESELECTIONMODE,
+    // unlike SCI_SETSELECTIONMODE, does not turn on extend-on-move. Lines mode
+    // re-applies the range itself. Only rectangle mode takes the range as its
+    // corners, so a thin selection passes through it first; setting a corner
+    // again then lays the selection out across its lines.
+    NSInteger selMode = [entry[@"selMode"] integerValue];
+    if (selMode == SC_SEL_RECTANGLE || selMode == SC_SEL_THIN) {
+        [sci message:SCI_CHANGESELECTIONMODE wParam:SC_SEL_RECTANGLE];
+        if (selMode == SC_SEL_THIN)
+            [sci message:SCI_CHANGESELECTIONMODE wParam:SC_SEL_THIN];
+        [sci message:SCI_SETANCHOR wParam:(uptr_t)anchor];
+    } else if (selMode > 0) {
+        [sci message:SCI_CHANGESELECTIONMODE wParam:(uptr_t)selMode];
+    }
+    sptr_t caretLine = [sci message:SCI_LINEFROMPOSITION wParam:(uptr_t)caret];
+    [sci message:SCI_ENSUREVISIBLEENFORCEPOLICY wParam:(uptr_t)caretLine];
+    [sci message:SCI_SETXOFFSET wParam:(uptr_t)[entry[@"xOffset"] longLongValue]];
+    [sci message:SCI_SETFIRSTVISIBLELINE wParam:(uptr_t)[entry[@"firstVisibleLine"] longLongValue]];
+}
+
+/// File > Restore Recent Closed File: reopen the most recently closed file tab
+/// with its view state. A file that is open again is focused instead, and
+/// entries whose file is gone are dropped on the way.
+- (void)restoreRecentClosedFile:(id)sender {
+    NSMutableArray<NSDictionary *> *stack = closedFileStack();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    while (stack.count) {
+        NSDictionary *entry = stack.lastObject;
+        [stack removeLastObject];
+        NSString *path = entry[@"filePath"];
+        if ([self _focusOpenFileAtPath:path]) return;
+        BOOL isDir = NO;
+        if (![fm fileExistsAtPath:path isDirectory:&isDir] || isDir) continue;
+
+        // Back to the secondary view it came from, unless the other split
+        // orientation is in use (the two are mutually exclusive).
+        NSString *view = entry[@"view"];
+        TabManager *mgr = _tabManager;
+        if ([view isEqualToString:@"V"] && _subTabManagerV && _subTabManagerH.allEditors.count == 0)
+            mgr = _subTabManagerV;
+        else if ([view isEqualToString:@"H"] && _subTabManagerH && _subTabManagerV.allEditors.count == 0)
+            mgr = _subTabManagerH;
+
+        EditorView *ed = [mgr openFileAtPath:path];
+        if (!ed) return;  // load failed; TabManager already showed the error
+        if (mgr == _subTabManagerV)      [self _ensureVerticalViewVisible];
+        else if (mgr == _subTabManagerH) [self _ensureHorizontalViewVisible];
+
+        [self _applyClosedFileState:entry toEditor:ed];
+        [mgr refreshTitleForEditor:ed];
+        [self addToRecentFiles:path];
+        [self updateTitle];
+        [self updateStatusBar];
+        return;
+    }
 }
 
 #pragma mark - File menu actions
@@ -5159,11 +5428,14 @@ static void removeMacroFromShortcutsXML(NSString *name) {
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = NO;
     [panel beginWithCompletionHandler:^(NSModalResponse r) {
-        if (r == NSModalResponseOK)
+        if (r == NSModalResponseOK) {
+            EditorView *last = nil;
             for (NSURL *u in panel.URLs) {
-                [self->_tabManager openFileAtPath:u.path];
-                [self addToRecentFiles:u.path];
+                EditorView *ed = [self openFileAtPath:u.path];
+                if (ed) last = ed;
             }
+            [self _surfaceWindowOfEditor:last];
+        }
         [self updateTitle];
     }];
 }
@@ -5909,7 +6181,9 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:name
                                                       action:@selector(_runSavedCommand:)
                                                keyEquivalent:@""];
-        item.target = self;
+        // No fixed target: the shared main menu is rebuilt by every window,
+        // so the action goes down the responder chain to the key window.
+        item.target = nil;
         item.representedObject = cmdText;
         item.tag = 9910;
 
@@ -6362,6 +6636,13 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
     }
 }
 
+/// Open `pane` if it is one of this window's split panes and is collapsed,
+/// so a tab selected there can be seen.
+- (void)_revealPane:(TabManager *)pane {
+    if (pane == _subTabManagerV)      [self _ensureVerticalViewVisible];
+    else if (pane == _subTabManagerH) [self _ensureHorizontalViewVisible];
+}
+
 // Move the same EditorView object (no content copy, no save prompt).
 // If the editor is already in the secondary pane, move it back to primary.
 - (void)_moveEditor:(EditorView *)ed toVertical:(BOOL)vertical {
@@ -6398,17 +6679,33 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
     [self updateTitle];
 }
 
+/// The Scintilla document `ed` shows (shared by an editor and its clone).
+static sptr_t NppDocumentOf(EditorView *ed) {
+    return ed ? [ed.scintillaView message:SCI_GETDOCPOINTER] : 0;
+}
+
+/// `ed` is closing for good. As -[TabManager removeEditor:] does, give its
+/// backup to a clone sibling that stays open and has none of its own yet;
+/// otherwise delete it.
+static void NppReleaseBackupOfClosingEditor(EditorView *ed) {
+    EditorView *sibling = ed.cloneSibling;
+    if (sibling && ed.backupFilePath.length && !sibling.backupFilePath.length) {
+        sibling.backupFilePath = ed.backupFilePath;
+        ed.backupFilePath = nil;
+    } else {
+        [ed discardBackup];
+    }
+}
+
 // Clone: share the same Scintilla document in the other view.
 // Both views stay in sync — edits in one appear in the other.
 - (void)_cloneEditor:(EditorView *)ed toVertical:(BOOL)vertical {
     if (!ed) return;
     TabManager *sub = vertical ? _subTabManagerV : _subTabManagerH;
-    EditorView *clone = [sub addNewTab];
-    [clone shareDocumentFrom:ed];
-    [sub refreshCurrentTabTitle];
-    if (vertical) [self _ensureVerticalViewVisible];
-    else          [self _ensureHorizontalViewVisible];
-    [self updateTitle];
+    // Like the move above (and Windows' Clone to Other View): a tab that is
+    // already in the split pane clones into the primary one.
+    TabManager *dst = ([self _managerOwningEditor:ed] == sub) ? _tabManager : sub;
+    [self _cloneEditor:ed into:dst ofController:self atIndex:NSIntegerMax];
 }
 
 - (void)moveToOtherVerticalView:(id)sender {
@@ -6451,6 +6748,415 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
     }
 
     [self updateTitle];
+}
+
+#pragma mark - Tab tear-off / Move to New Window
+
+// A tab dragged off its tab bar goes where Windows Notepad++ sends it
+// (TCN_TABDROPPEDOUTSIDE), with Option standing in for Ctrl:
+//  - onto its own pane's text area: a menu offers Move/Clone to Other View;
+//  - onto another pane's tab bar or text area, in this window or another:
+//    it moves there (Option: a clone opens there);
+//  - anywhere else in one of this app's windows: nothing happens;
+//  - outside every window: a new window opens holding it (Option: a clone).
+// "Move to New Window" in the tab menu also opens a new window. A moved tab
+// is the SAME EditorView
+// object moves, exactly as "Move to Other View" moves it between panes: the
+// buffer, undo history, unsaved changes, encoding, language, bookmarks, file
+// monitoring and backup file all travel with it, and nothing is reloaded from
+// disk. A cloned editor keeps sharing its document with its sibling, even
+// across windows.
+//
+// Session and backups need no extra bookkeeping: the session is written from
+// every live window's tab managers and each window's autosave timer walks its
+// own managers, so a moved editor is saved and backed up exactly once, by the
+// window it now lives in.
+
+/// Horizontal offset (pt) from the tab bar's left edge to where a torn-off
+/// tab's new window puts the pointer: roughly the middle of the first tab.
+static const CGFloat kTearOffGrabX = 60.0;
+/// Torn off from a full-screen window: distance (pt) from the pointer up to
+/// the new window's top edge (title bar plus toolbar above the tab bar).
+static const CGFloat kTearOffFullScreenTopGap = 90.0;
+
+/// `frame` shrunk to fit `screen`'s usable area and moved fully onto it.
+- (NSRect)_frame:(NSRect)frame fittedToScreen:(NSScreen *)screen {
+    NSRect vis = screen.visibleFrame;
+    frame.size.width  = MIN(frame.size.width,  NSWidth(vis));
+    frame.size.height = MIN(frame.size.height, NSHeight(vis));
+    frame.origin.x = MAX(NSMinX(vis), MIN(frame.origin.x, NSMaxX(vis) - NSWidth(frame)));
+    frame.origin.y = MAX(NSMinY(vis), MIN(frame.origin.y, NSMaxY(vis) - NSHeight(frame)));
+    return frame;
+}
+
+- (NSInteger)_totalEditorCount {
+    NSInteger n = 0;
+    for (TabManager *mgr in [self sessionTabManagers]) n += (NSInteger)mgr.allEditors.count;
+    return n;
+}
+
+- (nullable TabManager *)_managerOwningEditor:(EditorView *)ed {
+    for (TabManager *mgr in [self sessionTabManagers])
+        if ([mgr.allEditors containsObject:ed]) return mgr;
+    return nil;
+}
+
+/// YES when another window is open, i.e. closing this one would not quit.
+- (BOOL)_hasOtherLiveWindow {
+    id appDel = NSApp.delegate;
+    if (![appDel isKindOfClass:[AppDelegate class]]) return NO;
+    for (MainWindowController *mwc in [(AppDelegate *)appDel windowControllers])
+        if (mwc != self && !mwc.windowHasClosed) return YES;
+    return NO;
+}
+
+- (void)moveToNewWindow:(id)sender {
+    EditorView *ed = [self currentEditor];
+    if (!ed || [self _totalEditorCount] < 2) { NSBeep(); return; }
+    [self _moveEditor:ed toNewWindowAtScreenPoint:NSZeroPoint placeAtPoint:NO];
+}
+
+typedef NS_ENUM(NSInteger, NppTabDrop) {
+    NppTabDropNone,        // over this app's chrome: nothing happens
+    NppTabDropOwnPane,     // over the tab's own pane's text area: offer a menu
+    NppTabDropOtherPane,   // over another pane's text area (any window)
+    NppTabDropNewWindow,   // outside every window of this app
+};
+
+/// Where a tab dragged out of `src` and released at `sp` (away from every tab
+/// bar) goes. For NppTabDropOtherPane, `*outPane` and `*outMWC` name the pane.
+- (NppTabDrop)_tabDropAtScreenPoint:(NSPoint)sp source:(TabManager *)src
+                               pane:(TabManager * __strong *)outPane
+                         controller:(MainWindowController * __strong *)outMWC {
+    // The window under the pointer, looking beneath the click-through drag
+    // ghost that floats there while the tab is being dragged.
+    NSInteger num = [NSWindow windowNumberAtPoint:sp belowWindowWithWindowNumber:0];
+    NSWindow *win = [NSApp windowWithWindowNumber:num];
+    for (int i = 0; i < 4 && win.ignoresMouseEvents; i++) {
+        num = [NSWindow windowNumberAtPoint:sp belowWindowWithWindowNumber:num];
+        win = [NSApp windowWithWindowNumber:num];
+    }
+    if (!win) return NppTabDropNewWindow;     // the desktop or another app
+
+    MainWindowController *mwc = nil;
+    id appDel = NSApp.delegate;
+    if ([appDel isKindOfClass:[AppDelegate class]])
+        for (MainWindowController *c in [(AppDelegate *)appDel windowControllers])
+            if (c.window == win && !c.windowHasClosed) { mwc = c; break; }
+    if (!mwc) return NppTabDropNone;          // Find, Settings, a floating panel
+
+    for (TabManager *mgr in [mwc sessionTabManagers]) {
+        NSView *area = mgr.contentView;
+        // A collapsed split pane has no visible area and is not a target.
+        if (area.isHiddenOrHasHiddenAncestor || NSIsEmptyRect(area.visibleRect)) continue;
+        NSPoint p = [area convertPoint:[win convertPointFromScreen:sp] fromView:nil];
+        if (!NSPointInRect(p, area.visibleRect)) continue;
+        if (mgr == src) return NppTabDropOwnPane;
+        if (outPane) *outPane = mgr;
+        if (outMWC)  *outMWC  = mwc;
+        return NppTabDropOtherPane;
+    }
+    return NppTabDropNone;                    // toolbar, status bar, side panel
+}
+
+// TabManagerDelegate.
+- (BOOL)tabManager:(TabManager *)tabManager canReleaseEditor:(EditorView *)editor
+     atScreenPoint:(NSPoint)screenPoint copy:(BOOL)copy {
+    switch ([self _tabDropAtScreenPoint:screenPoint source:tabManager pane:NULL controller:NULL]) {
+        case NppTabDropNone:      return NO;
+        case NppTabDropOwnPane:
+        case NppTabDropOtherPane: return YES;
+        // A window's only tab is not moved out to a new window: there is
+        // nothing to separate it from. A clone of it can still go.
+        case NppTabDropNewWindow: return copy || [self _totalEditorCount] > 1;
+    }
+    return NO;
+}
+
+- (BOOL)tabManager:(TabManager *)tabManager releaseEditor:(EditorView *)editor
+     atScreenPoint:(NSPoint)screenPoint copy:(BOOL)copy {
+    if (![self tabManager:tabManager canReleaseEditor:editor atScreenPoint:screenPoint copy:copy])
+        return NO;
+    TabManager *pane = nil;
+    MainWindowController *dstMWC = nil;
+    switch ([self _tabDropAtScreenPoint:screenPoint source:tabManager pane:&pane controller:&dstMWC]) {
+        case NppTabDropNone:
+            return NO;
+        case NppTabDropOwnPane:
+            [self _showTabDropMenuForEditor:editor inPane:tabManager atScreenPoint:screenPoint];
+            return YES;
+        case NppTabDropOtherPane:
+            if (copy) [self _cloneEditor:editor into:pane ofController:dstMWC atIndex:NSIntegerMax];
+            else      [self _transferEditor:editor from:tabManager to:pane ofController:dstMWC
+                                    atIndex:NSIntegerMax];
+            return YES;
+        case NppTabDropNewWindow:
+            if (copy) {
+                // A tab already linked to a clone cannot get another one.
+                if (editor.cloneSibling) { NSBeep(); return YES; }
+                MainWindowController *dst = [self _newWindowForTabAtScreenPoint:screenPoint placeAtPoint:YES];
+                if (dst) [self _cloneEditor:editor into:dst->_tabManager ofController:dst atIndex:0];
+            } else {
+                [self _moveEditor:editor toNewWindowAtScreenPoint:screenPoint placeAtPoint:YES];
+            }
+            return YES;
+    }
+    return NO;
+}
+
+- (void)tabManager:(TabManager *)tabManager moveEditor:(EditorView *)editor
+      toTabManager:(TabManager *)target atIndex:(NSInteger)index copy:(BOOL)copy {
+    id owner = target.delegate;
+    if (![owner isKindOfClass:[MainWindowController class]]) return;
+    MainWindowController *dstMWC = (MainWindowController *)owner;
+    if (dstMWC.windowHasClosed) return;
+    if (copy) [self _cloneEditor:editor into:target ofController:dstMWC atIndex:index];
+    else      [self _transferEditor:editor from:tabManager to:target ofController:dstMWC atIndex:index];
+}
+
+/// The menu Windows Notepad++ shows when a tab is dropped on its own text
+/// area. Its commands act on the current document, so the dropped tab is
+/// selected first; they are validated like the View > Move/Clone items.
+- (void)_showTabDropMenuForEditor:(EditorView *)ed inPane:(TabManager *)pane
+                    atScreenPoint:(NSPoint)sp {
+    NSUInteger idx = [pane.allEditors indexOfObject:ed];
+    if (idx == NSNotFound) return;
+    [pane selectTabAtIndex:(NSInteger)idx];
+
+    NppLocalizer *loc = [NppLocalizer shared];
+    NSMenu *menu = [[NSMenu alloc] init];
+    NSArray *items = @[
+        @[@"Move to Other Vertical View",    NSStringFromSelector(@selector(moveToOtherVerticalView:))],
+        @[@"Clone to Other Vertical View",   NSStringFromSelector(@selector(cloneToOtherVerticalView:))],
+        @[@""],
+        @[@"Move to Other Horizontal View",  NSStringFromSelector(@selector(moveToOtherHorizontalView:))],
+        @[@"Clone to Other Horizontal View", NSStringFromSelector(@selector(cloneToOtherHorizontalView:))],
+    ];
+    for (NSArray *it in items) {
+        if (it.count < 2) { [menu addItem:[NSMenuItem separatorItem]]; continue; }
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:[loc translate:it[0]]
+                                                    action:NSSelectorFromString(it[1])
+                                             keyEquivalent:@""];
+        mi.target = self;
+        [menu addItem:mi];
+    }
+    NSView *view = self.window.contentView;
+    NSPoint p = [view convertPoint:[self.window convertPointFromScreen:sp] fromView:nil];
+    [menu popUpMenuPositioningItem:nil atLocation:p inView:view];
+}
+
+/// Open a clone of `ed` (sharing its document) in pane `dst` of `dstMWC`,
+/// at insertion slot `index` (clamped). As in Windows, a pane that already
+/// shows the document just activates that tab.
+- (void)_cloneEditor:(EditorView *)ed into:(TabManager *)dst
+        ofController:(MainWindowController *)dstMWC atIndex:(NSInteger)index {
+    if (!ed || !dst || !dstMWC) return;
+    sptr_t doc = NppDocumentOf(ed);
+    NSArray<EditorView *> *existing = dst.allEditors;
+    for (NSUInteger i = 0; i < existing.count; i++) {
+        if (NppDocumentOf(existing[i]) == doc) {
+            [dstMWC _revealPane:dst];   // e.g. a clone in a collapsed split pane
+            [dst selectTabAtIndex:(NSInteger)i];
+            if (dstMWC != self) [dstMWC.window makeKeyAndOrderFront:nil];
+            return;
+        }
+    }
+    // cloneSibling links exactly one pair of tabs (Save As, closing and the
+    // save prompt rely on it), so a document is shown by at most two tabs.
+    // Windows has the same limit: one tab per view, and two views.
+    if (ed.cloneSibling) { NSBeep(); return; }
+    EditorView *clone = [dst addNewTab];
+    [clone shareDocumentFrom:ed];
+    // Unpinned tabs follow the leading run of pinned ones.
+    NSInteger pinnedRun = 0;
+    while (pinnedRun < dst.tabBar.tabCount && [dst.tabBar isTabPinnedAtIndex:pinnedRun]) pinnedRun++;
+    NSInteger at = (NSInteger)dst.allEditors.count - 1;
+    NSInteger want = MAX(pinnedRun, MIN(index, at));
+    for (; at > want; at--) [dst swapEditorAtIndex:at withIndex:at - 1];
+    [dst selectTabAtIndex:want];
+    [dst refreshCurrentTabTitle];
+
+    [dstMWC _revealPane:dst];
+    if (dstMWC != self) [dstMWC.window makeKeyAndOrderFront:nil];
+    [dstMWC updateTitle];
+    [dstMWC updateStatusBar];
+}
+
+/// Open a new window holding `ed`. With `placeAtPoint`, the window takes this
+/// window's size and is placed so its first tab sits under `screenPoint`
+/// (where a dragged tab was released); otherwise it is offset like Window >
+/// New Window.
+- (void)_moveEditor:(EditorView *)ed toNewWindowAtScreenPoint:(NSPoint)screenPoint
+       placeAtPoint:(BOOL)placeAtPoint {
+    TabManager *src = [self _managerOwningEditor:ed];
+    if (!src || [self _totalEditorCount] < 2) return;
+    MainWindowController *dst = [self _newWindowForTabAtScreenPoint:screenPoint placeAtPoint:placeAtPoint];
+    if (!dst) return;
+    [self _transferEditor:ed from:src to:dst->_tabManager ofController:dst atIndex:0];
+}
+
+/// A new, empty window for a tab leaving this one. See -_moveEditor:toNewWindowAtScreenPoint:placeAtPoint:.
+- (nullable MainWindowController *)_newWindowForTabAtScreenPoint:(NSPoint)screenPoint
+                                                   placeAtPoint:(BOOL)placeAtPoint {
+    id appDel = NSApp.delegate;
+    if (![appDel isKindOfClass:[AppDelegate class]]) return nil;
+
+    // Size: this window's, unless it is full screen (a new window must not
+    // copy the screen-filling size), in which case the stock 1024x768.
+    BOOL srcFullScreen = (self.window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    NSRect frame = self.window.frame;
+    if (srcFullScreen) frame.size = NSMakeSize(1024, 768);
+
+    NSScreen *screen = self.window.screen ?: [NSScreen mainScreen];
+    if (placeAtPoint) {
+        // Put the new window's first tab under the pointer, on the screen the
+        // tab was dropped on.
+        for (NSScreen *s in [NSScreen screens])
+            if (NSPointInRect(screenPoint, s.frame)) { screen = s; break; }
+        if (srcFullScreen) {
+            // No usable bar geometry to copy: hang the window from the pointer,
+            // leaving room for the title bar and toolbar above the tabs.
+            frame.origin = NSMakePoint(screenPoint.x - kTearOffGrabX,
+                                       screenPoint.y + kTearOffFullScreenTopGap - NSHeight(frame));
+        } else {
+            NppTabBar *bar = _tabManager.tabBar;
+            NSRect barRect = [self.window convertRectToScreen:[bar convertRect:bar.bounds toView:nil]];
+            frame.origin.x += screenPoint.x - (NSMinX(barRect) + kTearOffGrabX);
+            frame.origin.y += screenPoint.y - NSMidY(barRect);
+        }
+    }
+    // Never larger than the screen's usable area, and kept on it.
+    if (screen) frame = [self _frame:frame fittedToScreen:screen];
+
+    MainWindowController *dst = [(AppDelegate *)appDel openNewWindowWithFrame:frame];
+    if (!dst) return nil;
+    if (!placeAtPoint) {
+        // Menu command: cascade from this window the standard way (with a
+        // zero point the call on self.window only reports the next cascade
+        // point), then keep the result on screen.
+        NSRect vis = screen.visibleFrame;
+        NSPoint next = srcFullScreen ? NSMakePoint(NSMinX(vis) + 40, NSMaxY(vis) - 40)
+                                     : [self.window cascadeTopLeftFromPoint:NSZeroPoint];
+        [dst.window cascadeTopLeftFromPoint:next];
+        if (screen)
+            [dst.window setFrame:[self _frame:dst.window.frame fittedToScreen:screen] display:NO];
+    }
+    return dst;
+}
+
+/// Move `ed` from `src` (a pane of this window) to `dst` (a pane of `dstMWC`,
+/// which may be this window) at insertion slot `index`, keeping its pin and
+/// tab color, then tidy up whatever the move left behind here.
+- (void)_transferEditor:(EditorView *)ed from:(TabManager *)src to:(TabManager *)dst
+           ofController:(MainWindowController *)dstMWC atIndex:(NSInteger)index {
+    if (!ed || !src || !dst || src == dst || !dstMWC) return;
+    NSInteger srcIdx = (NSInteger)[src.allEditors indexOfObject:ed];
+    if (srcIdx == NSNotFound) return;
+
+    // `dst` already shows this document (its clone): as Windows does, show
+    // that tab and close this one, which the clone keeps the text alive for.
+    // If it was this window's only tab, the window closes as after any move.
+    if (ed.cloneSibling) {
+        sptr_t doc = NppDocumentOf(ed);
+        NSArray<EditorView *> *there = dst.allEditors;
+        for (NSUInteger i = 0; i < there.count; i++) {
+            if (NppDocumentOf(there[i]) != doc) continue;
+            [dst selectTabAtIndex:(NSInteger)i];
+            if (dstMWC != self) [dstMWC.window makeKeyAndOrderFront:nil];
+            EditorView *shown = src.currentEditor;
+            if (shown && shown != ed) {
+                // A background tab: drop it the way a move does, which keeps
+                // the source pane on the tab it shows (-removeEditor: would
+                // select the neighbour), then release it as a close would.
+                [src evictEditor:ed];
+                NppReleaseBackupOfClosingEditor(ed);
+                [ed prepareForClose];
+                [self _settleAfterEditorLeft:src];
+                return;
+            }
+            _closingIntoClone = YES;
+            [src removeEditor:ed];
+            _closingIntoClone = NO;
+            return;
+        }
+    }
+    BOOL pinned = [src.tabBar isTabPinnedAtIndex:srcIdx];
+    NSInteger colorId = [src.tabBar tabColorAtIndex:srcIdx];
+
+    [src evictEditor:ed];
+    // Moving the primary view's last tab into this window's split pane: refill
+    // the primary BEFORE adopting (as -_moveEditor:toVertical: does), so the
+    // adopted tab, not the fresh untitled one, ends up active.
+    if (dstMWC == self && src == _tabManager && _tabManager.allEditors.count == 0)
+        [_tabManager addNewTab];
+    // Pinned tabs stay a leading group: a pinned tab lands among them, an
+    // unpinned one after them (the tab bar's drop marker applies the same rule).
+    NSInteger pinnedRun = 0;
+    while (pinnedRun < dst.tabBar.tabCount && [dst.tabBar isTabPinnedAtIndex:pinnedRun]) pinnedRun++;
+    index = pinned ? MIN(index, pinnedRun) : MAX(index, pinnedRun);
+    [dst adoptEditor:ed atIndex:index];
+    NSInteger dstIdx = (NSInteger)[dst.allEditors indexOfObject:ed];
+    if (dstIdx != NSNotFound) {
+        if (pinned)       [dst.tabBar pinTabAtIndex:dstIdx toggle:YES];
+        if (colorId >= 0) [dst.tabBar setTabColorAtIndex:dstIdx colorId:colorId];
+    }
+
+    // A split pane receiving the tab must be open to show it.
+    [dstMWC _revealPane:dst];
+
+    if (dstMWC != self) {
+        [dstMWC updateTitle];
+        [dstMWC updateStatusBar];
+        [dstMWC.window makeKeyAndOrderFront:nil];
+    }
+    [self _settleAfterEditorLeft:src];
+}
+
+/// Restore this window's invariants after an editor left pane `src`: an
+/// emptied split pane collapses, an emptied primary view gets a fresh tab
+/// (as "Move to Other View" does), and a window left with no tabs at all
+/// closes, unless it is the last window.
+- (void)_settleAfterEditorLeft:(TabManager *)src {
+    if ([self _totalEditorCount] == 0) {
+        if ([self _hasOtherLiveWindow]) {
+            // Close on the next turn of the run loop: this is reached from
+            // inside the tab bar's mouse tracking, and closing releases this
+            // controller and its views. Hide it now so it never shows empty.
+            [self.window orderOut:nil];
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                MainWindowController *strongSelf = weakSelf;
+                if (strongSelf && !strongSelf.windowHasClosed && [strongSelf _totalEditorCount] == 0)
+                    [strongSelf.window close];
+            });
+            return;
+        }
+        [_tabManager addNewTab];
+    } else if (src == _subTabManagerV && src.allEditors.count == 0) {
+        [_vSplitView setPosition:MAX(NSWidth(_vSplitView.frame), 9999) ofDividerAtIndex:0];
+    } else if (src == _subTabManagerH && src.allEditors.count == 0) {
+        [_hSplitView setPosition:MAX(NSHeight(_hSplitView.frame), 9999) ofDividerAtIndex:0];
+    } else if (src == _tabManager && src.allEditors.count == 0) {
+        [_tabManager addNewTab];
+    }
+
+    // The active pane may have just been emptied: re-point it at a pane that
+    // still has tabs, re-selecting there so the side panels, status bar and
+    // plugins follow.
+    if (_activeTabManager.allEditors.count == 0) {
+        for (TabManager *mgr in [self sessionTabManagers]) {
+            if (mgr.allEditors.count == 0) continue;
+            NSInteger sel = (NSInteger)[mgr.allEditors indexOfObject:mgr.currentEditor];
+            [mgr selectTabAtIndex:(sel == NSNotFound ? 0 : sel)];
+            break;
+        }
+    }
+    // A background tab may have left without any selection change, so no
+    // didSelectEditor: refreshed the Document List: reload it here or its rows
+    // (and their context menu) would still point at the departed editor.
+    if (_docListPanel) [_docListPanel reloadData];
+    [self updateTitle];
+    [self updateStatusBar];
 }
 
 #pragma mark - Pin / Lock Tab
@@ -6679,6 +7385,7 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
     if (action == @selector(saveCurrentMacro:))     return ed && !recording && ed.macroActions.count > 0;
     if (action == @selector(runSavedMacro:))        return ed && !recording;
     if (action == @selector(trimTrailingSpaceAndSave:)) return _tabManager.allEditors.count > 0;
+    if (action == @selector(restoreRecentClosedFile:)) return [self _hasRestorableClosedFile];
 
     // Scroll sync — disabled when no split view is active
     BOOL hasSplitView = (_subTabManagerV.allEditors.count > 0 || _subTabManagerH.allEditors.count > 0);
@@ -6705,6 +7412,10 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
 
     if (action == @selector(resetView:))
         return vHasTabs || hHasTabs;
+
+    // Move to New Window: needs another tab to leave behind.
+    if (action == @selector(moveToNewWindow:))
+        return ed != nil && [self _totalEditorCount] > 1;
 
     // Always on Top checkmark
     if (action == @selector(toggleAlwaysOnTop:)) {
@@ -6919,8 +7630,9 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
 }
 
 - (void)_ensureFindWindow {
-    FindWindow *fw = [FindWindow sharedWindow];
-    if (!fw.delegate) fw.delegate = self;
+    // The Find window is shared by every window; it acts on whichever window
+    // last invoked it, not the first one that ever did.
+    [FindWindow sharedWindow].delegate = self;
 }
 
 - (void)_fillFindFieldWithSelectionIfEnabled {
@@ -7639,8 +8351,8 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
 }
 
 - (void)findWindow:(FindWindow *)fw navigateToFile:(NSString *)path atLine:(NSInteger)line {
-    [self openFileAtPath:path];
-    EditorView *ed = [self currentEditor];
+    // The file may be open in another window: use the editor actually shown.
+    EditorView *ed = [self openFileAtPath:path];
     if (ed && line > 0) [ed goToLineNumber:line];
 }
 
@@ -7668,8 +8380,8 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
           navigateToFile:(NSString *)path atLine:(NSInteger)line
                matchText:(NSString *)text matchCase:(BOOL)mc {
     if (!path.length || line <= 0) return;
-    [self openFileAtPath:path];
-    EditorView *ed = [self currentEditor];
+    // The file may be open in another window: use the editor actually shown.
+    EditorView *ed = [self openFileAtPath:path];
     if (ed && line > 0) {
         [ed goToLineNumber:line];
         // Highlight the line
@@ -7720,8 +8432,8 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
 }
 
 - (void)gitPanel:(GitPanel *)panel diffFileAtPath:(NSString *)path {
-    [self openFileAtPath:path];
-    [[self currentEditor] applyGitDiffHighlights];
+    // The file may be open in another window: highlight the editor shown.
+    [[self openFileAtPath:path] applyGitDiffHighlights];
 }
 
 - (void)gitPanelDidRequestClose:(GitPanel *)panel {
@@ -8266,7 +8978,9 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
         NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:udl.name
                                                     action:@selector(setUDLLanguageFromMenu:)
                                              keyEquivalent:@""];
-        mi.target = self;
+        // No fixed target: the shared main menu is rebuilt by every window,
+        // so the action goes down the responder chain to the key window.
+        mi.target = nil;
         mi.representedObject = udl.name;
         mi.tag = 8800;
         [langMenu insertItem:mi atIndex:insertIdx];
@@ -8631,6 +9345,8 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
     [self _refreshToolbarStates];
 }
 
+// Sent for closes and also for -evictEditor: (a tab moving out), so it must
+// not reshape panes: a moving tab is briefly in no pane at all.
 - (void)tabManager:(id)tabManager didCloseEditor:(EditorView *)editor {
     [self updateTitle];
     if (_docListPanel) [_docListPanel reloadData];
@@ -8648,6 +9364,39 @@ static NSArray<NSDictionary *> *convertRecordedToXmlFormat(NSArray<NSDictionary 
     // app will quit automatically.
     [self.window performClose:nil];
     return YES;
+}
+
+// A pane may lose its last tab to a close only while another pane of this
+// window still has tabs; the pane is then hidden (-tabManagerDidBecomeEmpty:).
+// A tab closed because its clone replaced it elsewhere may also empty the
+// whole window, which then closes as after a move.
+- (BOOL)tabManagerMayBecomeEmpty:(TabManager *)tabManager {
+    if (_closingIntoClone) return YES;
+    if (_inCloseBatch && tabManager == _tabManager) return NO;
+    return [self _totalEditorCount] - (NSInteger)tabManager.allEditors.count > 0;
+}
+
+- (void)tabManagerDidBecomeEmpty:(TabManager *)tabManager {
+    [self _paneEmptiedByClose:tabManager];
+}
+
+/// Windows Notepad++ hides a view whose last tab is closed while the other
+/// view still has tabs. An emptied split pane collapses. The primary view
+/// cannot be hidden here, so it takes the split pane's tabs instead, which
+/// looks the same: one view holding the remaining documents. A window left
+/// with no tabs at all closes, or gets a fresh tab if it is the last window.
+- (void)_paneEmptiedByClose:(TabManager *)pane {
+    if (pane != _tabManager || [self _totalEditorCount] == 0) {
+        [self _settleAfterEditorLeft:pane];
+        return;
+    }
+    TabManager *sub = _subTabManagerV.allEditors.count ? _subTabManagerV : _subTabManagerH;
+    if (sub.allEditors.count == 0) { [_tabManager addNewTab]; return; }
+    EditorView *shown = sub.currentEditor;
+    for (EditorView *e in [sub.allEditors copy])
+        [self _transferEditor:e from:sub to:_tabManager ofController:self atIndex:NSIntegerMax];
+    NSUInteger i = [_tabManager.allEditors indexOfObject:shown];
+    if (i != NSNotFound) [_tabManager selectTabAtIndex:(NSInteger)i];
 }
 
 #pragma mark - Cursor notification
@@ -8936,10 +9685,13 @@ typedef NS_ENUM(NSInteger, NppBatchCloseDecision) {
     BOOL allowAll = dirtyCount > 1;
 
     BOOL discardAll = NO;
+    // A batch that empties the primary view (Close All) leaves an untitled tab
+    // there rather than pulling the split pane's tabs in mid-batch.
+    _inCloseBatch = YES;
     for (EditorView *ed in editors) {
         if (ed.isModified && !ed.cloneSibling && !discardAll) {
             switch ([self _promptBatchSaveBeforeClose:ed allowAll:allowAll]) {
-                case NppBatchCloseCancel:     return;            // abort the whole batch
+                case NppBatchCloseCancel:     _inCloseBatch = NO; return;  // abort the whole batch
                 case NppBatchCloseDiscardAll: discardAll = YES; break;
                 case NppBatchCloseSaveAttempted:
                     if (ed.isModified) continue;                 // save failed/declined — keep this tab
@@ -8949,6 +9701,7 @@ typedef NS_ENUM(NSInteger, NppBatchCloseDecision) {
         }
         [mgr removeEditor:ed];
     }
+    _inCloseBatch = NO;
     [self updateTitle];
 }
 
@@ -11194,6 +11947,13 @@ static int64_t _sysctlInt(const char *name) {
 
 #pragma mark - NSWindowDelegate
 
+// With several windows open, the shared Find window's buttons must act on the
+// document window the user is working in. Retarget it whenever this window
+// becomes key (it is never created here just for that).
+- (void)windowDidBecomeKey:(NSNotification *)n {
+    [FindWindow existingWindow].delegate = self;
+}
+
 - (void)windowWillClose:(NSNotification *)n {
     // The session save already ran in -windowShouldClose:, while this window was
     // still live. From here on the receiver must not contribute tabs to a later
@@ -11209,6 +11969,36 @@ static int64_t _sysctlInt(const char *name) {
     _scrollSyncTimer = nil;
     [self saveWindowFrame];
     // Note: session already saved in windowShouldClose:
+
+    // Another window stays open (e.g. this one closed because its last tab was
+    // dragged into it): hand it the shared per-app state that pointed here, and
+    // leave the auxiliary windows up, since the app is not going away.
+    MainWindowController *survivor = nil;
+    id appDel = NSApp.delegate;
+    if ([appDel isKindOfClass:[AppDelegate class]]) {
+        for (MainWindowController *mwc in [(AppDelegate *)appDel windowControllers])
+            if (mwc != self && !mwc.windowHasClosed) { survivor = mwc; break; }
+    }
+    if (survivor) {
+        // This window's documents are closed for good (-windowShouldClose:
+        // already settled their unsaved changes). Release them as closing a
+        // tab does: their file-monitor timers would otherwise keep them alive,
+        // and a clone whose sibling lives on in another window must unlink, or
+        // that tab would later close without a save prompt. The sibling takes
+        // over the backup if it has none yet.
+        if (![(AppDelegate *)appDel isTerminating]) {
+            for (TabManager *mgr in [self sessionTabManagers]) {
+                for (EditorView *ed in mgr.allEditors) {
+                    if (ed.cloneSibling) NppReleaseBackupOfClosingEditor(ed);
+                    [ed prepareForClose];
+                }
+            }
+        }
+        FindWindow *fw = [FindWindow sharedWindow];
+        if (fw.delegate == (id)self) fw.delegate = survivor;
+        [(AppDelegate *)appDel windowControllerWillClose:self];
+        return;
+    }
 
     // Close all auxiliary windows so the app can terminate cleanly.
     // Without this, standalone windows (Plugins Admin, Find, Style Configurator, etc.)
@@ -11251,6 +12041,9 @@ static int64_t _sysctlInt(const char *name) {
     if (!terminating && [self sessionPersistenceEnabled]) {
         [self saveSessionForAllWindows];
     }
+    // Closing a window closes its tabs; keep them restorable from another
+    // window. Quitting does not close tabs, so it records nothing.
+    if (!terminating) [self _recordClosedTabsOfWindow];
     writeConfigXML();
     return YES;
 }
@@ -11427,6 +12220,12 @@ static NSString *languageDisplayName(NSString *langCode) {
 }
 
 - (void)updateStatusBar {
+    CGFloat statusSize = MAX(9.0, MIN(32.0, 11.0 + [self currentEditor].zoomLevel));
+    for (NSTextField *label in @[_statusLeft, _statusRight, _gitBranchLabel]) {
+        label.font = [NSFont monospacedDigitSystemFontOfSize:statusSize weight:NSFontWeightRegular];
+        label.textColor = NSColor.labelColor;
+    }
+    _statusHeight.constant = MAX(22.0, ceil(statusSize + 10.0));
     EditorView *ed = [self currentEditor];
     if (!ed) { _statusLeft.stringValue = _statusRight.stringValue = @""; return; }
     sptr_t docLength = [ed.scintillaView message:SCI_GETLENGTH wParam:0 lParam:0];
@@ -11520,6 +12319,17 @@ static NSString *languageDisplayName(NSString *langCode) {
     for (TabManager *mgr in @[_tabManager, _subTabManagerH, _subTabManagerV]) {
         [mgr refreshTitleForEditor:editor];
         if (sibling) [mgr refreshTitleForEditor:sibling];
+    }
+    // A clone dragged into another window keeps its sibling link, so its tab
+    // there goes stale at the same moment. Repaint it in that window directly
+    // (calling its -refreshTabsForEditor: would bounce straight back here).
+    id siblingOwner = sibling.window.windowController;
+    if (siblingOwner && siblingOwner != self &&
+        [siblingOwner isKindOfClass:[MainWindowController class]]) {
+        MainWindowController *other = (MainWindowController *)siblingOwner;
+        for (TabManager *mgr in [other sessionTabManagers])
+            [mgr refreshTitleForEditor:sibling];
+        [other updateTitle];
     }
     [self updateTitle];
     if (_docListPanel && [_sidePanelHost hasPanel:_docListPanel])
